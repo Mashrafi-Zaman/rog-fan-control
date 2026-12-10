@@ -1,0 +1,4 @@
+#!/bin/sh
+# systemd-sleep hook: the EC forgets the fan boost after suspend, so re-apply it.
+[ "$1" = "post" ] && /usr/local/lib/rog-fan-control/rog-fan-helper restore >/dev/null 2>&1
+exit 0

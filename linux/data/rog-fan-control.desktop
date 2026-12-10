@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ROG Fan Boost
+Comment=Fan speed slider for ASUS ROG GL553VD
+Exec=/usr/local/bin/rog-fan-gui
+Icon=/usr/share/pixmaps/rog-fan-control.png
+Categories=System;Settings;HardwareSettings;
+Terminal=false

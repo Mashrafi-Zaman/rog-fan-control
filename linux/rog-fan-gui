@@ -1,0 +1,242 @@
+#!/usr/bin/python3
+"""rog-fan-gui - Linux take on ROG Gaming Center's "Fan Boost" window (GL553VD)."""
+import glob
+import math
+import os
+import subprocess
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib, Gdk  # noqa: E402
+
+HELPER = os.environ.get("ROGFAN_HELPER", "/usr/local/lib/rog-fan-control/rog-fan-helper")
+CONF = "/etc/rog-fan-control.conf"
+RUN_DIR = "/run/rog-fan-control"          # written by the rog-fan-control service
+ICON = "/usr/share/pixmaps/rog-fan-control.png"
+THUMB_PX = 20          # slider knob size (see CSS below), Gaming Center's MAX zone width
+APPLY_DELAY_MS = 500   # Gaming Center waits 500 ms after the slider stops too
+RPM_POLL_MS = 1000
+
+CSS = b"""
+window { background: #120607; color: #f2e6e6; }
+.title { font-size: 20px; font-weight: bold; letter-spacing: 4px; color: #ff2a3a; }
+.sub { color: #b9a3a5; font-size: 11px; letter-spacing: 2px; }
+.rpm { font-size: 46px; font-weight: bold; color: #ffffff; }
+.unit { color: #b9a3a5; font-size: 13px; }
+.state { font-size: 15px; font-weight: bold; color: #ff2a3a; }
+.state.max { color: #ffb000; }
+.err { color: #ff8080; font-size: 11px; }
+.pct { font-size: 15px; font-weight: bold; color: #f2e6e6; }
+scale trough { min-height: 8px; background: #3a1416; border-radius: 4px; }
+scale highlight { background: linear-gradient(to right, #8c0010, #ff2a3a); border-radius: 4px; }
+scale slider { min-width: 20px; min-height: 20px; background: #ff2a3a;
+               border: 2px solid #ffd0d4; border-radius: 10px; }
+scale marks, scale mark { color: #b9a3a5; }
+button { background: #2a0c0e; color: #f2e6e6; border: 1px solid #ff2a3a;
+         border-radius: 0; padding: 6px 16px; }
+button:hover { background: #4a1418; }
+"""
+
+
+def read_conf_percent():
+    try:
+        with open(CONF) as f:
+            for line in f:
+                if line.strip().startswith("percent="):
+                    return max(0, min(100, int(line.split("=", 1)[1])))
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def find_rpm_file():
+    """asus-wmi exposes DSTS(0x00110013)*100 as hwmon fan1_input, readable without root."""
+    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+        try:
+            with open(os.path.join(d, "name")) as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        p = os.path.join(d, "fan1_input")
+        if name.startswith("asus") and os.path.exists(p):
+            return p
+    return None
+
+
+def read_run(name):
+    try:
+        with open(os.path.join(RUN_DIR, name)) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def state_text(p):
+    if p >= 100:
+        return "MAX"
+    if p == 0:
+        return "AUTO"
+    return "BOOST %d%%" % p
+
+
+class FanWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="ROG Fan Boost")
+        self.set_default_size(520, 300)
+        self.set_border_width(24)
+        self.pending = None
+        self.rpm_file = find_rpm_file()
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.add(box)
+
+        title = Gtk.Label(label="FAN BOOST", xalign=0)
+        title.get_style_context().add_class("title")
+        sub = Gtk.Label(label="SYSTEM FAN  ·  GL553VD", xalign=0)
+        sub.get_style_context().add_class("sub")
+        box.pack_start(title, False, False, 0)
+        box.pack_start(sub, False, False, 0)
+
+        rpm_row = Gtk.Box(spacing=8)
+        if os.path.exists(ICON):
+            try:
+                from gi.repository import GdkPixbuf
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_size(ICON, 52, 52)
+                rpm_row.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 4)
+            except Exception:
+                pass
+        self.rpm = Gtk.Label(label="----")
+        self.rpm.get_style_context().add_class("rpm")
+        unit = self.unit = Gtk.Label(label="RPM")
+        unit.get_style_context().add_class("unit")
+        unit.set_valign(Gtk.Align.END)
+        unit.set_no_show_all(False)
+        self.state = Gtk.Label()
+        self.state.get_style_context().add_class("state")
+        self.state.set_hexpand(True)
+        self.state.set_halign(Gtk.Align.END)
+        self.state.set_valign(Gtk.Align.END)
+        rpm_row.pack_start(self.rpm, False, False, 0)
+        rpm_row.pack_start(unit, False, False, 0)
+        rpm_row.pack_start(self.state, True, True, 0)
+        box.pack_start(rpm_row, False, False, 6)
+
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.scale.set_draw_value(False)
+        for v, txt in ((0, "Auto"), (25, None), (50, None), (75, None), (100, "Max")):
+            self.scale.add_mark(v, Gtk.PositionType.BOTTOM, txt)
+        self.scale.set_value(read_conf_percent())
+        self.scale.connect("change-value", self.on_change_value)
+        self.scale.connect("value-changed", self.on_changed)
+        self.scale.set_hexpand(True)
+        self.pct = Gtk.Label()
+        self.pct.get_style_context().add_class("pct")
+        self.pct.set_width_chars(5)
+        srow = Gtk.Box(spacing=12)
+        srow.pack_start(self.scale, True, True, 0)
+        srow.pack_start(self.pct, False, False, 0)
+        box.pack_start(srow, False, False, 0)
+
+        btns = Gtk.Box(spacing=8)
+        for label, val in (("Auto", 0), ("Max", 100)):
+            b = Gtk.Button(label=label)
+            b.connect("clicked", lambda _b, v=val: self.scale.set_value(v))
+            btns.pack_start(b, False, False, 0)
+        box.pack_start(btns, False, False, 6)
+
+        self.msg = Gtk.Label(xalign=0)
+        self.msg.set_line_wrap(True)
+        self.msg.get_style_context().add_class("err")
+        box.pack_end(self.msg, False, False, 0)
+
+        self.update_state()
+        self.poll_rpm()
+        GLib.timeout_add(RPM_POLL_MS, self.poll_rpm)
+
+    def update_state(self):
+        p = int(self.scale.get_value())
+        self.state.set_text(state_text(p))
+        self.pct.set_text("%d%%" % p)
+        ctx = self.state.get_style_context()
+        (ctx.add_class if p >= 100 else ctx.remove_class)("max")
+
+    def on_change_value(self, scale, scroll, value):
+        """Quantize like Gaming Center's ROGGPUSliderBar: the mouse gives
+        floor(position / (width/99)) = 0..98 and 100 only at the very end; 99 never occurs."""
+        cur = int(scale.get_value())
+        if scroll == Gtk.ScrollType.JUMP:            # click or drag
+            width = max(1, scale.get_range_rect().width)
+            usable = max(1, width - THUMB_PX)         # Gaming Center: TotalMoveDistance - dot width
+            x = max(0.0, min(1.0, value / 100.0)) * width
+            if x <= 0:
+                v = 0
+            elif x >= usable:                         # last thumb-width of the track = MAX
+                v = 100
+            else:
+                v = min(98, int(math.floor(x / (usable / 99.0))))
+        else:                                        # keys / wheel: plain steps, skipping 99
+            v = max(0, min(100, int(round(value))))
+            if v == 99:
+                v = 100 if v > cur else 98
+        if v != cur:
+            scale.set_value(v)
+        return True
+
+    def on_changed(self, _scale):
+        self.update_state()
+        if self.pending:
+            GLib.source_remove(self.pending)
+        self.pending = GLib.timeout_add(APPLY_DELAY_MS, self.apply)
+
+    def apply(self):
+        self.pending = None
+        p = int(self.scale.get_value())
+        try:
+            r = subprocess.run(["pkexec", HELPER, "set", str(p)],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                self.msg.set_text("Could not set fan: " + (r.stderr.strip() or "cancelled"))
+            elif self.rpm_file or self.msg.get_text().startswith("Could not"):
+                self.msg.set_text("")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.msg.set_text("Could not run helper: %s" % e)
+        return False
+
+    def poll_rpm(self):
+        val = None
+        if self.rpm_file:
+            try:
+                with open(self.rpm_file) as f:
+                    val = f.read().strip()
+            except OSError:
+                val = None
+        if val is None:
+            val = read_run("rpm")
+        if val in ("25500", "max"):          # EC reports 255*100 at MAX, like Gaming Center show MAX
+            val = "MAX"
+        self.rpm.set_text(val if val and val != "n/a" else "----")
+        self.unit.set_visible(val != "MAX")
+        status = read_run("status")
+        if status and status.startswith("error") and not self.msg.get_text():
+            self.msg.set_text("Fan service: " + status[6:])
+        elif status is None and not self.msg.get_text():
+            self.msg.set_text("The rog-fan-control service isn't running "
+                              "(sudo systemctl start rog-fan-control).")
+        elif status and status.startswith("ok") and self.msg.get_text().startswith(("Fan service", "The rog-fan")):
+            self.msg.set_text("")
+        return True
+
+
+def main():
+    prov = Gtk.CssProvider()
+    prov.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    w = FanWindow()
+    w.connect("destroy", Gtk.main_quit)
+    w.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,13 @@
+[Unit]
+Description=ROG fan boost (keeps the fan setting applied, publishes fan rpm)
+After=sys-kernel-debug.mount systemd-modules-load.service
+Wants=sys-kernel-debug.mount
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/rog-fan-control/rog-fan-helper daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

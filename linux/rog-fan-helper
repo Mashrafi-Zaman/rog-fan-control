@@ -1,0 +1,282 @@
+#!/usr/bin/python3
+"""rog-fan-helper - root-side backend for rog-fan-control (ASUS GL553VD).
+
+Recreates exactly what ROG Gaming Center does on Windows
+(AsusWin32API.ATKHelper.SetSystemFanStatus):
+
+    DEVS(0x00110015, value)      value 0..limit = fan boost offset, 255 = MAX
+    DSTS(0x00110013)             low 16 bits * 100 = fan rpm
+
+The calls go through the kernel's asus-nb-wmi debugfs interface, with the
+acpi_call module as a fallback.
+
+Usage (as root):
+    rog-fan-helper probe          check the firmware supports the fan slider
+    rog-fan-helper get            print current state as key=value lines
+    rog-fan-helper set PERCENT    0..100, same scale as the Gaming Center slider
+    rog-fan-helper raw VALUE      write a raw firmware value 0..255 (debugging)
+    rog-fan-helper restore        re-apply the last saved setting
+    rog-fan-helper daemon         service mode: restore at boot and after resume,
+                                  publish rpm in /run/rog-fan-control/rpm
+"""
+import os
+import re
+import sys
+import time
+
+DEV_FAN_SLIDER = 0x00110015   # ATKHelper.SystemFanSilder
+DEV_FAN_RPM = 0x00110013      # read by FanBoostSettingContent_ViewModel.DisplayInformation
+PRESENT = 0x00010000          # "device present" bit in a DSTS answer
+MAX_VALUE = 255               # what Gaming Center writes when the slider is at 100
+RPM_MAX_MARK = 25500          # at MAX the EC reports 255*100 instead of real rpm (Gaming Center shows [MAX])
+
+DEBUGFS = os.environ.get("ROGFAN_DEBUGFS", "/sys/kernel/debug/asus-nb-wmi")
+ACPI_CALL = os.environ.get("ROGFAN_ACPI_CALL", "/proc/acpi/call")
+ATKD_METHOD = os.environ.get("ROGFAN_ATKD", r"\_SB.ATKD.WMNB")
+CONF = os.environ.get("ROGFAN_CONF", "/etc/rog-fan-control.conf")
+
+METHOD_DSTS = 0x53545344  # 'DSTS'
+METHOD_DEVS = 0x53564544  # 'DEVS'
+
+
+class FanError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- config
+def load_conf():
+    conf = {"limit": 50, "percent": 0}   # 50 = Gaming Center's default SystemFanLimit
+    try:
+        with open(CONF) as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = (s.strip() for s in line.split("=", 1))
+                    if k in conf:
+                        conf[k] = int(v)
+    except (OSError, ValueError):
+        pass
+    conf["limit"] = min(100, max(10, conf["limit"]))  # same clamp as GetSystemFanLimit
+    conf["percent"] = min(100, max(0, conf["percent"]))
+    return conf
+
+
+def save_conf(conf):
+    tmp = CONF + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("# rog-fan-control settings\n")
+        f.write("# limit: firmware value used at 99% of the slider "
+                "(Gaming Center registry SystemFanLimit, 10..100)\n")
+        f.write("limit=%d\npercent=%d\n" % (conf["limit"], conf["percent"]))
+    os.replace(tmp, CONF)
+
+
+def percent_to_value(percent, limit):
+    """Same arithmetic as g_SystemSilderBarTimer_Tick in ROGGamingCenter.exe."""
+    if percent >= 100:
+        return MAX_VALUE
+    return int(round(percent * (limit / 100.0)))
+
+
+# ---------------------------------------------------------------- backends
+def _debugfs_call(kind, dev, param=0):
+    with open(os.path.join(DEBUGFS, "dev_id"), "w") as f:
+        f.write("%#x" % dev)
+    if kind == "devs":
+        with open(os.path.join(DEBUGFS, "ctrl_param"), "w") as f:
+            f.write("%#x" % param)
+    with open(os.path.join(DEBUGFS, kind)) as f:
+        out = f.read()
+    # "DSTS(0x110013) = 0x10030"  /  "DEVS(0x110015, 0x5) = 0x1"
+    m = re.search(r"=\s*(0x[0-9a-fA-F]+|-?\d+)", out)
+    if not m:
+        raise FanError("unexpected debugfs answer: %r" % out.strip())
+    return int(m.group(1), 0) & 0xFFFFFFFF
+
+
+def _acpi_call(method_id, dev, param=0):
+    buf = dev.to_bytes(4, "little") + param.to_bytes(4, "little")
+    cmd = "%s 0x0 %#x b%s" % (ATKD_METHOD, method_id, buf.hex())
+    with open(ACPI_CALL, "w") as f:
+        f.write(cmd)
+    with open(ACPI_CALL) as f:
+        out = f.read().strip().rstrip("\x00")
+    if out.startswith("Error"):
+        raise FanError("acpi_call: " + out)
+    return int(out, 0) & 0xFFFFFFFF
+
+
+_BACKEND = None
+
+
+def backend():
+    """Pick a working route to the firmware by actually trying it.
+
+    debugfs is preferred, but Secure Boot "lockdown" makes its files unwritable,
+    so a failed test call falls through to acpi_call."""
+    global _BACKEND
+    if _BACKEND:
+        return _BACKEND
+    errors = []
+    if os.path.isdir(DEBUGFS):
+        try:
+            _debugfs_call("dsts", DEV_FAN_SLIDER)
+            _BACKEND = "debugfs"
+            return _BACKEND
+        except (OSError, FanError) as e:
+            errors.append("debugfs: %s" % e)
+    else:
+        errors.append("debugfs: %s missing (asus-nb-wmi not loaded or debugfs not mounted)" % DEBUGFS)
+    if os.path.exists(ACPI_CALL):
+        try:
+            _acpi_call(METHOD_DSTS, DEV_FAN_SLIDER)
+            _BACKEND = "acpi_call"
+            return _BACKEND
+        except (OSError, FanError, ValueError) as e:
+            errors.append("acpi_call: %s" % e)
+    else:
+        errors.append("acpi_call: %s missing (modprobe acpi_call)" % ACPI_CALL)
+    raise FanError("can't reach the ASUS firmware. " + "; ".join(errors))
+
+
+def dsts(dev):
+    if backend() == "debugfs":
+        return _debugfs_call("dsts", dev)
+    return _acpi_call(METHOD_DSTS, dev)
+
+
+def devs(dev, param):
+    if backend() == "debugfs":
+        return _debugfs_call("devs", dev, param)
+    return _acpi_call(METHOD_DEVS, dev, param)
+
+
+# ---------------------------------------------------------------- commands
+def read_rpm():
+    v = dsts(DEV_FAN_RPM)
+    if not v & PRESENT:
+        return None
+    return (v & 0xFFFF) * 100
+
+
+def rpm_text(rpm):
+    if rpm is None:
+        return "n/a"
+    return "max" if rpm == RPM_MAX_MARK else str(rpm)
+
+
+def cmd_probe():
+    v = dsts(DEV_FAN_SLIDER)
+    print("backend=%s" % backend())
+    print("slider_dsts=%#x" % v)
+    print("slider_supported=%d" % (1 if v & PRESENT else 0))
+    rpm = read_rpm()
+    print("rpm=%s" % rpm_text(rpm))
+    return 0 if v & PRESENT else 2
+
+
+def cmd_get():
+    conf = load_conf()
+    rpm = read_rpm()
+    print("percent=%d" % conf["percent"])
+    print("limit=%d" % conf["limit"])
+    print("rpm=%s" % rpm_text(rpm))
+    return 0
+
+
+def apply_percent(percent, save=True):
+    conf = load_conf()
+    percent = min(100, max(0, percent))
+    value = percent_to_value(percent, conf["limit"])
+    devs(DEV_FAN_SLIDER, value)
+    if save:
+        conf["percent"] = percent
+        save_conf(conf)
+    print("percent=%d value=%d" % (percent, value))
+    return 0
+
+
+RUN_DIR = os.environ.get("ROGFAN_RUN", "/run/rog-fan-control")
+
+
+def _publish(name, value):
+    tmp = os.path.join(RUN_DIR, name + ".tmp")
+    with open(tmp, "w") as f:
+        f.write("%s\n" % value)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, os.path.join(RUN_DIR, name))
+
+
+def cmd_daemon():
+    """Long-running service: keeps the setting applied and exposes the rpm to the GUI."""
+    os.makedirs(RUN_DIR, exist_ok=True)
+    os.chmod(RUN_DIR, 0o755)
+    started = time.monotonic()
+    reapplied_late = False
+    last_gap = None
+    last_conf = None
+    first = True
+    while True:
+        try:
+            # time spent suspended = BOOTTIME - MONOTONIC; a jump means we just resumed
+            gap = time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+            resumed = last_gap is not None and gap - last_gap > 2
+            last_gap = gap
+            late = not reapplied_late and time.monotonic() - started > 15
+            if late:
+                reapplied_late = True
+            try:
+                conf_mtime = os.stat(CONF).st_mtime
+            except OSError:
+                conf_mtime = None
+            changed = last_conf is not None and conf_mtime != last_conf
+            last_conf = conf_mtime
+            if first or resumed or late or changed:
+                if resumed:
+                    time.sleep(2)   # give the EC a moment after wake
+                apply_percent(load_conf()["percent"], save=False)
+                first = False
+            rpm = read_rpm()
+            _publish("rpm", rpm_text(rpm))
+            _publish("status", "ok backend=%s" % backend())
+        except (FanError, OSError, ValueError) as e:
+            try:
+                _publish("status", "error %s" % e)
+            except OSError:
+                pass
+            time.sleep(4)
+        sys.stdout.flush()
+        time.sleep(1)
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__.strip(), file=sys.stderr)
+        return 1
+    cmd = argv[1]
+    try:
+        if cmd == "probe":
+            return cmd_probe()
+        if cmd == "get":
+            return cmd_get()
+        if cmd == "set" and len(argv) == 3:
+            return apply_percent(int(argv[2]))
+        if cmd == "raw" and len(argv) == 3:
+            value = int(argv[2], 0)
+            if not 0 <= value <= 255:
+                raise FanError("raw value must be 0..255")
+            print("answer=%#x" % devs(DEV_FAN_SLIDER, value))
+            return 0
+        if cmd == "restore":
+            return apply_percent(load_conf()["percent"], save=False)
+        if cmd == "daemon":
+            return cmd_daemon()
+    except (FanError, OSError, ValueError) as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 3
+    print(__doc__.strip(), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
