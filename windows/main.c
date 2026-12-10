@@ -30,15 +30,10 @@
 #define APP_CLASS      L"ROGFanControlWnd"
 #define APP_TITLE      L"ROG Fan Boost"
 #define REG_KEY        L"Software\\ROGFanControl"
-#define WM_TRAY        (WM_APP + 1)
 #define WM_SHOWME      (WM_APP + 2)
 #define T_RPM          1
 #define T_APPLY        2
 #define T_RESUME       3
-#define ID_OPEN        100
-#define ID_AUTO        101
-#define ID_MAX         102
-#define ID_EXIT        103
 
 /* palette */
 #define C_BG     RGB(18, 6, 7)
@@ -58,8 +53,6 @@ static int g_rpm = -1;
 static BOOL g_dragging;
 static int g_hot = 0;           /* 1 = Auto button, 2 = Max button */
 static wchar_t g_msg[160];
-static NOTIFYICONDATAW g_nid;
-static UINT g_taskbarCreated;
 static int g_dpi = 96;
 static HFONT f_title, f_sub, f_rpm, f_unit, f_state, f_btn, f_msg;
 
@@ -146,32 +139,13 @@ static void save_setting(void)
     }
 }
 
-/* ----------------------------------------------------------------- tray */
+/* ---------------------------------------------------------------- state */
 static const wchar_t *state_text(wchar_t *buf, int n)
 {
     if (g_percent >= 100) lstrcpynW(buf, L"MAX", n);
     else if (g_percent == 0) lstrcpynW(buf, L"AUTO", n);
     else _snwprintf(buf, n, L"BOOST %d%%", g_percent);
     return buf;
-}
-
-static void tray_update(BOOL add)
-{
-    wchar_t st[32];
-    g_nid.cbSize = sizeof g_nid;
-    g_nid.hWnd = g_wnd;
-    g_nid.uID = 1;
-    g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
-    g_nid.uCallbackMessage = WM_TRAY;
-    g_nid.hIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON,
-                                    GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
-    if (g_rpm == RPM_MAX_MARK)
-        _snwprintf(g_nid.szTip, 128, L"ROG Fan Boost - MAX");
-    else if (g_rpm >= 0)
-        _snwprintf(g_nid.szTip, 128, L"ROG Fan Boost - %s - %d RPM", state_text(st, 32), g_rpm);
-    else
-        _snwprintf(g_nid.szTip, 128, L"ROG Fan Boost - %s", state_text(st, 32));
-    Shell_NotifyIconW(add ? NIM_ADD : NIM_MODIFY, &g_nid);
 }
 
 static void show_window(void)
@@ -195,7 +169,7 @@ static void set_percent(int p, BOOL debounce)
     g_percent = p;
     InvalidateRect(g_wnd, NULL, FALSE);
     if (debounce) SetTimer(g_wnd, T_APPLY, 500, NULL);   /* Gaming Center waits 500 ms too */
-    else { KillTimer(g_wnd, T_APPLY); apply_fan(); save_setting(); tray_update(FALSE); }
+    else { KillTimer(g_wnd, T_APPLY); apply_fan(); save_setting(); }
 }
 
 /* Same mapping as Gaming Center's ROGGPUSliderBar.ComputerNewValue:
@@ -384,12 +358,9 @@ static LRESULT CALLBACK wndproc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
     POINT pt;
     RECT t;
 
-    if (m == g_taskbarCreated && m) { tray_update(TRUE); return 0; }
-
     switch (m) {
     case WM_CREATE:
         g_wnd = hw;
-        tray_update(TRUE);
         apply_fan();                        /* re-apply saved setting on start */
         g_rpm = read_rpm();
         SetTimer(hw, T_RPM, 1000, NULL);
@@ -412,13 +383,11 @@ static LRESULT CALLBACK wndproc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
             if (r != g_rpm) {
                 g_rpm = r;
                 if (IsWindowVisible(hw)) InvalidateRect(hw, NULL, FALSE);
-                tray_update(FALSE);
             }
         } else if (wp == T_APPLY) {
             KillTimer(hw, T_APPLY);
             apply_fan();
             save_setting();
-            tray_update(FALSE);
             InvalidateRect(hw, NULL, FALSE);
         } else if (wp == T_RESUME) {
             KillTimer(hw, T_RESUME);
@@ -476,25 +445,7 @@ static LRESULT CALLBACK wndproc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
         case VK_NEXT:  set_percent(step_percent(g_percent, -10), TRUE); break;
         case VK_HOME:  set_percent(0, TRUE); break;
         case VK_END:   set_percent(100, TRUE); break;
-        case VK_ESCAPE: ShowWindow(hw, SW_HIDE); break;
-        }
-        return 0;
-
-    case WM_TRAY:
-        if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
-            show_window();
-        } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
-            HMENU mn = CreatePopupMenu();
-            AppendMenuW(mn, MF_STRING, ID_OPEN, L"Open");
-            AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(mn, MF_STRING | (g_percent == 0 ? MF_CHECKED : 0), ID_AUTO, L"Auto");
-            AppendMenuW(mn, MF_STRING | (g_percent >= 100 ? MF_CHECKED : 0), ID_MAX, L"Max");
-            AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(mn, MF_STRING, ID_EXIT, L"Exit (fans back to Auto)");
-            GetCursorPos(&pt);
-            SetForegroundWindow(hw);
-            TrackPopupMenu(mn, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, NULL);
-            DestroyMenu(mn);
+        case VK_ESCAPE: PostMessageW(hw, WM_CLOSE, 0, 0); break;
         }
         return 0;
 
@@ -502,28 +453,13 @@ static LRESULT CALLBACK wndproc(HWND hw, UINT m, WPARAM wp, LPARAM lp)
         show_window();
         return 0;
 
-    case WM_COMMAND:
-        switch (LOWORD(wp)) {
-        case ID_OPEN: show_window(); break;
-        case ID_AUTO: set_percent(0, FALSE); break;
-        case ID_MAX:  set_percent(100, FALSE); break;
-        case ID_EXIT: {
-            int saved = g_percent;
-            g_percent = 0;
-            apply_fan();                 /* leave the fans on BIOS auto control */
-            g_percent = saved;           /* keep the user's choice for next start */
-            DestroyWindow(hw);
-            break;
-        }
-        }
-        return 0;
-
     case WM_CLOSE:
-        ShowWindow(hw, SW_HIDE);         /* keep running in the tray */
+        /* like Gaming Center: closing the app leaves the fan setting in the firmware;
+           the scheduled task "ROG Fan Control" re-applies it at sign-in and after sleep */
+        DestroyWindow(hw);
         return 0;
 
     case WM_DESTROY:
-        Shell_NotifyIconW(NIM_DELETE, &g_nid);
         if (g_atk != INVALID_HANDLE_VALUE) CloseHandle(g_atk);
         PostQuitMessage(0);
         return 0;
@@ -538,7 +474,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     HWND hw;
     HDC sdc;
     RECT r;
-    BOOL tray_only = cmd && wcsstr(cmd, L"--tray") != NULL;
     HANDLE mutex;
     (void)prev; (void)show;
 
@@ -548,10 +483,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         return 0;
     }
 
+    if (cmd && wcsstr(cmd, L"--apply")) {   /* scheduled task: re-apply the saved setting, no UI */
+        load_setting();
+        apply_fan();
+        Sleep(15000);                        /* the BIOS sometimes resets it shortly after boot/resume */
+        apply_fan();
+        return 0;
+    }
+
     mutex = CreateMutexW(NULL, TRUE, L"ROGFanControl_SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND other = FindWindowW(APP_CLASS, NULL);
-        if (other && !tray_only) {
+        if (other) {
             DWORD pid = 0;
             GetWindowThreadProcessId(other, &pid);
             AllowSetForegroundWindow(pid);   /* we were just launched by the user, so we may hand focus over */
@@ -566,7 +509,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     ReleaseDC(NULL, sdc);
     make_fonts();
     load_setting();
-    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     wc.cbSize = sizeof wc;
     wc.lpfnWndProc = wndproc;
@@ -592,7 +534,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
             if (set) set(hw, 20, &on, sizeof on);
         }
     }
-    if (!tray_only) show_window();
+    show_window();
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);

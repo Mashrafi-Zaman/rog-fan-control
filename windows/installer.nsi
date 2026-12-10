@@ -2,12 +2,15 @@
 Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "WordFunc.nsh"
+!include "LogicLib.nsh"
 
 !define APP      "ROG Fan Control"
 !define EXE      "ROGFanControl.exe"
-!define VER      "1.2.0"
+!define VER      "1.2.1"
 !define UNKEY    "Software\Microsoft\Windows\CurrentVersion\Uninstall\ROGFanControl"
 !define RUNKEY   "Software\Microsoft\Windows\CurrentVersion\Run"
+!define TASK     "ROG Fan Control"
 
 Name "${APP}"
 OutFile "ROGFanControl-Setup-${VER}.exe"
@@ -15,7 +18,7 @@ InstallDir "$PROGRAMFILES64\${APP}"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 BrandingText "${APP} ${VER}"
-VIProductVersion "1.2.0.0"
+VIProductVersion "1.2.1.0"
 VIAddVersionKey "ProductName" "${APP}"
 VIAddVersionKey "FileDescription" "${APP} Setup"
 VIAddVersionKey "FileVersion" "${VER}"
@@ -72,10 +75,32 @@ Section "!${APP}" SecMain
   WriteRegDWORD HKLM "${UNKEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNKEY}" "NoRepair" 1
   WriteRegDWORD HKLM "${UNKEY}" "EstimatedSize" 150
-SectionEnd
 
-Section "Start with Windows (tray, re-applies fan setting)" SecAuto
-  WriteRegStr HKLM "${RUNKEY}" "ROGFanControl" '"$INSTDIR\${EXE}" --tray'
+  ; v1.2.1: no tray icon and no startup entry any more (remove the one older versions added)
+  DeleteRegValue HKLM "${RUNKEY}" "ROGFanControl"
+  DeleteRegValue HKCU "${RUNKEY}" "ROGFanControl"
+
+  ; scheduled task: re-applies the saved fan setting at sign-in and after sleep, then exits
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\task.xml" "task.xml"
+  FileOpen $0 "$PLUGINSDIR\task.xml" r
+  FileOpen $1 "$PLUGINSDIR\task16.xml" w
+  FileWriteWord $1 0xFEFF
+  loop:
+    FileRead $0 $2
+    StrCmp $2 "" done
+    ${WordReplace} $2 "%INSTDIR%" "$INSTDIR" "+" $2
+    FileWriteUTF16LE $1 $2
+    Goto loop
+  done:
+  FileClose $0
+  FileClose $1
+  nsExec::ExecToLog 'schtasks /Delete /TN "${TASK}" /F'
+  nsExec::ExecToLog 'schtasks /Create /TN "${TASK}" /XML "$PLUGINSDIR\task16.xml" /F'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_ICONEXCLAMATION "Couldn't create the scheduled task that restores the fan setting after sign-in and sleep (schtasks error $0).$\r$\nThe app itself works; the setting just won't be restored automatically."
+  ${EndIf}
 SectionEnd
 
 Section "Desktop shortcut" SecDesk
@@ -84,7 +109,6 @@ SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "The fan control app."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecAuto} "Runs in the system tray at sign-in and restores your fan setting after boot and sleep. Recommended."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesk} "Put a shortcut on the desktop."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
@@ -96,7 +120,9 @@ Section "Uninstall"
   nsExec::Exec 'taskkill /f /im ${EXE}'
   Sleep 500
   ExecWait '"$INSTDIR\${EXE}" --reset'
+  nsExec::ExecToLog 'schtasks /Delete /TN "${TASK}" /F'
   DeleteRegValue HKLM "${RUNKEY}" "ROGFanControl"
+  DeleteRegValue HKCU "${RUNKEY}" "ROGFanControl"
   DeleteRegKey HKLM "${UNKEY}"
   Delete "$DESKTOP\${APP}.lnk"
   RMDir /r "$SMPROGRAMS\${APP}"

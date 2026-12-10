@@ -37,9 +37,9 @@ On 2017 ROG Strix laptops, ROG Gaming Center is the only tool that can raise the
 
 - 🎚️ **Same slider as Gaming Center.** Same 0–100 % scale, same percent-to-firmware mapping (including .NET's round-half-to-even), a **MAX** zone in the last thumb-width of the track, and a 500 ms debounce.
 - 🌀 **Live fan RPM.** Shows **MAX** when the firmware reports full speed, as Gaming Center does.
-- 🔁 **Remembers your setting.** It's re-applied at boot or logon, again 15 s later (the BIOS sometimes resets it), and after every resume from sleep.
+- 🔁 **Remembers your setting, like Gaming Center.** Closing the app keeps the fan where you left it. It's re-applied at sign-in, again 15 s later (the BIOS sometimes resets it), and after every resume from sleep, with no tray icon or startup app.
 - 🪶 **Lightweight.**
-  - Windows: one ~50 KB static Win32 exe with a tray icon and no .NET.
+  - Windows: one ~50 KB static Win32 exe, no .NET, no tray icon, nothing running in the background.
   - Linux: Python + GTK 3 and a tiny root helper.
 - 🐧 **Works out of the box on Linux.** The installer handles apt, dnf, pacman and zypper, uses `asus-nb-wmi` debugfs, and falls back to `acpi_call` automatically under Secure Boot lockdown.
 - 🔒 **Safe.** It writes only the register and values Gaming Center writes. 0 hands control back to the BIOS. The fans can never be slowed below the BIOS curve or stopped.
@@ -72,9 +72,11 @@ The app needs the ASUS ATK firmware device **`0x00110015`**, the *System Fan* sl
 
 ### 🪟 Windows 10 / 11
 
-1. Download **`ROGFanControl-Setup-1.2.0.exe`** from [Releases](https://github.com/Mashrafi-Zaman/rog-fan-control/releases/latest) and run it.
+1. Download **`ROGFanControl-Setup-1.2.1.exe`** from [Releases](https://github.com/Mashrafi-Zaman/rog-fan-control/releases/latest) and run it.
 2. Close or uninstall ROG Gaming Center, so the two apps don't fight over the fan.
-3. Launch **ROG Fan Control** from the Start menu. It runs in the tray and starts with Windows.
+3. Launch **ROG Fan Control** from the Start menu, set the slider and close it. The setting stays.
+
+To keep the setting after a reboot or sleep, the installer adds a scheduled task named **ROG Fan Control**. At sign-in and on wake from sleep it runs `ROGFanControl.exe --apply` for about 15 seconds, re-applies your saved value and exits. It never shows a window, a tray icon or a Startup-apps entry. Uninstalling removes it.
 
 On first run the app imports Gaming Center's `SystemFanOffset` setting from the registry.
 
@@ -82,7 +84,7 @@ You can also use the portable **`ROGFanControl.exe`**, which needs no install.
 
 | Option | What it does |
 |---|---|
-| `--tray` | start minimized to the tray |
+| `--apply` | re-apply the saved setting and exit, with no window (what the scheduled task runs) |
 | `--reset` | set the fan back to Auto and exit |
 
 > Windows SmartScreen may warn because the exe isn't code-signed. Click **More info → Run anyway**, or build it yourself (see below).
@@ -145,7 +147,7 @@ cd windows
 x86_64-w64-mingw32-windres app.rc -O coff -o app.res.o
 x86_64-w64-mingw32-gcc -O2 -municode -mwindows -static -s main.c app.res.o \
     -o ROGFanControl.exe -lgdi32 -luser32 -lshell32 -ladvapi32
-makensis installer.nsi        # → ROGFanControl-Setup-1.2.0.exe
+makensis installer.nsi        # → ROGFanControl-Setup-1.2.1.exe
 ```
 Native MSYS2/MinGW works the same way.
 </details>
@@ -160,7 +162,7 @@ Nothing to compile. The app is Python 3 + PyGObject (GTK 3). Run `sudo ./install
 
 ```
 rog-fan-control/
-├── windows/   main.c · app.rc · app.manifest · app.ico · installer.nsi
+├── windows/   main.c · app.rc · app.manifest · app.ico · installer.nsi · task.xml
 ├── linux/     rog-fan-gui · rog-fan-helper · install.sh · uninstall.sh · data/
 └── docs/      screenshots
 ```
